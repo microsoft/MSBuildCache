@@ -6,9 +6,11 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using DotNet.Globbing;
 using Microsoft.Build.Experimental.FileAccess;
 using Microsoft.Build.Experimental.ProjectCache;
+using Microsoft.Build.Framework;
 using Microsoft.MSBuildCache.Fingerprinting;
 
 namespace Microsoft.MSBuildCache.FileAccess;
@@ -36,6 +38,8 @@ internal sealed class FileAccessRepository : IDisposable
 
     private readonly PluginSettings _pluginSettings;
 
+    private int _lateAccessCount;
+
     public FileAccessRepository(PluginLoggerBase logger, PluginSettings pluginSettings)
     {
         _logger = logger;
@@ -53,6 +57,11 @@ internal sealed class FileAccessRepository : IDisposable
         _fileAccessStates.Clear();
     }
 
+    /// <summary>
+    /// The number of file accesses reported after their project finished, outside the allowed patterns.
+    /// </summary>
+    public int LateAccessCount => Volatile.Read(ref _lateAccessCount);
+
     public void AddFileAccess(NodeContext nodeContext, FileAccessData fileAccessData)
         => GetFileAccessesState(nodeContext).AddFileAccess(fileAccessData);
 
@@ -63,7 +72,7 @@ internal sealed class FileAccessRepository : IDisposable
         => GetFileAccessesState(nodeContext).FinishProject();
 
     private FileAccessesState GetFileAccessesState(NodeContext nodeContext)
-        => _fileAccessStates.GetOrAdd(nodeContext, nodeContext => new FileAccessesState(nodeContext, _logger, _pluginSettings, _processTable));
+        => _fileAccessStates.GetOrAdd(nodeContext, nodeContext => new FileAccessesState(nodeContext, _logger, _pluginSettings, _processTable, () => Interlocked.Increment(ref _lateAccessCount)));
 
     /// <summary>
     /// Builds the "ever-written or ancestor-of-written" set used to filter self-output probe
@@ -202,6 +211,8 @@ internal sealed class FileAccessRepository : IDisposable
 
         private readonly ConcurrentDictionary<ulong, string> _processTable;
 
+        private readonly Action _onLateAccess;
+
         private readonly StreamWriter _logFileStream;
 
         private Dictionary<string, FileAccessInfo>? _fileTable = new(StringComparer.OrdinalIgnoreCase);
@@ -216,16 +227,23 @@ internal sealed class FileAccessRepository : IDisposable
 
         private bool _isFinished;
 
+        private bool _hasLoggedLateAccess;
+
+        // FinishProject closes the log when no late access is allowed: such accesses are only logged to the build.
+        private bool _isLogClosed;
+
         public FileAccessesState(
             NodeContext nodeContext,
             PluginLoggerBase logger,
             PluginSettings pluginSettings,
-            ConcurrentDictionary<ulong, string> processTable)
+            ConcurrentDictionary<ulong, string> processTable,
+            Action onLateAccess)
         {
             _nodeContext = nodeContext;
             _logger = logger;
             _pluginSettings = pluginSettings;
             _processTable = processTable;
+            _onLateAccess = onLateAccess;
 
             // Only allocate the observations list when the feature flag is on. AddFileAccess uses _observations
             // being null vs non-null as the capture-or-skip signal so flag-off doesn't pay any per-probe cost.
@@ -277,9 +295,26 @@ internal sealed class FileAccessRepository : IDisposable
                     }
                     else
                     {
-                        throw new InvalidOperationException(
+                        // The project's cache entry is already stored, so this access may be missing from it, or may belong to
+                        // another project: MSBuild attributes a report to the request executing on the node when it handles the
+                        // report (dotnet/msbuild#15741). Either way the cache may be incorrect, so the build fails. This method
+                        // runs on MSBuild's file access reporting thread, where an exception would crash the build: log an error,
+                        // and the plugin fails the build when it ends. One error per project, then messages: such accesses come in bursts.
+                        _onLateAccess();
+                        string message =
                             $"File access reported from process `{processName}` after the project finished. " +
-                            $"This may lead to incorrect caching. Node Id: {_nodeContext.Id}, Path: {path}");
+                            $"This may lead to incorrect caching. Node Id: {_nodeContext.Id}, Path: {path}";
+                        if (_hasLoggedLateAccess)
+                        {
+                            _logger.LogMessage(message, MessageImportance.Low);
+                        }
+                        else
+                        {
+                            _hasLoggedLateAccess = true;
+                            _logger.LogError(message);
+                        }
+
+                        return;
                     }
                 }
 
@@ -424,6 +459,12 @@ internal sealed class FileAccessRepository : IDisposable
 
                 _processTable.TryRemove(processData.ProcessId, out _);
 
+                // FinishProject may have closed the log already.
+                if (_isLogClosed)
+                {
+                    return;
+                }
+
                 _logFileStream.WriteLine(
                     "Process exited. PId: {0}, Parent: {1}, Name: {2}, ExitCode: {3}, CreationTime: {4}, ExitTime: {5}",
                     processData.ProcessId,
@@ -459,6 +500,7 @@ internal sealed class FileAccessRepository : IDisposable
                     _pluginSettings.AllowProcessCloseAfterProjectFinishProcessPatterns.Count == 0)
                 {
                     _logFileStream.Dispose();
+                    _isLogClosed = true;
                 }
             }
 
