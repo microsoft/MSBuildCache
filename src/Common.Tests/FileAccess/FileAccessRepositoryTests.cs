@@ -73,7 +73,7 @@ public sealed class FileAccessRepositoryTests
     }
 
     [TestMethod]
-    public void LateReadsAreAWarningOnceThenMessages()
+    public void LateAccessesAreAnErrorOnceThenMessages()
     {
         string testDirectory = CreateTestDirectory();
         MockPluginLogger logger = new();
@@ -85,9 +85,9 @@ public sealed class FileAccessRepositoryTests
         repository.AddFileAccess(nodeContext, CreateFileAccess(Path.Combine(testDirectory, "b.csproj"), RequestedAccess.Probe, error: 0));
 
         Assert.HasCount(2, logger.LogEntries);
-        Assert.AreEqual(PluginLogLevel.Warning, logger.LogEntries[0].LogLevel);
+        Assert.AreEqual(PluginLogLevel.Error, logger.LogEntries[0].LogLevel);
         Assert.AreEqual(PluginLogLevel.Message, logger.LogEntries[1].LogLevel);
-        Assert.AreEqual(0, repository.LateWriteCount);
+        Assert.AreEqual(2, repository.LateAccessCount);
     }
 
     [TestMethod]
@@ -103,11 +103,11 @@ public sealed class FileAccessRepositoryTests
 
         Assert.HasCount(1, logger.LogEntries);
         Assert.AreEqual(PluginLogLevel.Error, logger.LogEntries[0].LogLevel);
-        Assert.AreEqual(1, repository.LateWriteCount);
+        Assert.AreEqual(1, repository.LateAccessCount);
     }
 
     [TestMethod]
-    public void LateFailedWriteIsAWarning()
+    public void LateFailedWriteIsAnError()
     {
         string testDirectory = CreateTestDirectory();
         MockPluginLogger logger = new();
@@ -118,8 +118,8 @@ public sealed class FileAccessRepositoryTests
         repository.AddFileAccess(nodeContext, CreateFileAccess(Path.Combine(testDirectory, "out.dll"), RequestedAccess.Write, error: 5));
 
         Assert.HasCount(1, logger.LogEntries);
-        Assert.AreEqual(PluginLogLevel.Warning, logger.LogEntries[0].LogLevel);
-        Assert.AreEqual(0, repository.LateWriteCount);
+        Assert.AreEqual(PluginLogLevel.Error, logger.LogEntries[0].LogLevel);
+        Assert.AreEqual(1, repository.LateAccessCount);
     }
 
     [TestMethod]

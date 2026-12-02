@@ -359,7 +359,7 @@ public abstract class MSBuildCachePluginBase<TPluginSettings> : ProjectCachePlug
     private async Task EndBuildInnerAsync(PluginLoggerBase logger, CancellationToken cancellationToken)
     {
         // Read before DisposeAsync releases the repository.
-        int lateWriteCount = _fileAccessRepository?.LateWriteCount ?? 0;
+        int lateAccessCount = _fileAccessRepository?.LateAccessCount ?? 0;
 
         try
         {
@@ -386,10 +386,10 @@ public abstract class MSBuildCachePluginBase<TPluginSettings> : ProjectCachePlug
         // The handlers log their errors there instead, and the build fails here: MSBuild fails the build when
         // EndBuildAsync logs an error.
         int fileAccessHandlerFailureCount = Volatile.Read(ref _fileAccessHandlerFailureCount);
-        if (lateWriteCount > 0 || fileAccessHandlerFailureCount > 0)
+        if (lateAccessCount > 0 || fileAccessHandlerFailureCount > 0)
         {
             logger.LogError(
-                $"The build may have cached incorrect results: {lateWriteCount} file(s) written after their project finished, " +
+                $"The build may have cached incorrect results: {lateAccessCount} file access(es) reported after their project finished, " +
                 $"{fileAccessHandlerFailureCount} file access report(s) failed. See the errors above.");
         }
     }
