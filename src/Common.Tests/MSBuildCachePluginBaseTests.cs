@@ -12,8 +12,10 @@ using BuildXL.Cache.ContentStore.Hashing;
 using DotNet.Globbing;
 using Microsoft.Build.Construction;
 using Microsoft.Build.Execution;
+using Microsoft.Build.Experimental.FileAccess;
 using Microsoft.Build.Experimental.ProjectCache;
 using Microsoft.MSBuildCache.Caching;
+using Microsoft.MSBuildCache.FileAccess;
 using Microsoft.MSBuildCache.Fingerprinting;
 using Microsoft.MSBuildCache.Tests.Mocks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -240,6 +242,70 @@ public sealed class MSBuildCachePluginBaseTests
         }
     }
 
+    [TestMethod]
+    [DoNotParallelize]
+#pragma warning disable CA2000 // Ownership is transferred to the plugin, which EndBuildAsync disposes.
+    public async Task EndBuildAsyncFailsTheBuildOnALateAccessReportedWhileItShutsDown()
+    {
+        string logRoot = Path.Combine(Path.GetTempPath(), "MSBuildCacheTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(logRoot);
+        try
+        {
+            FileAccessRepository repository = new(NullPluginLogger.Instance, new PluginSettings { RepoRoot = logRoot });
+            NodeContext nodeContext = new(
+                logRoot,
+                new ProjectInstance(ProjectRootElement.Create()),
+                Array.Empty<NodeContext>(),
+                "p.proj",
+                new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                Array.Empty<string>(),
+                null,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            _ = repository.FinishProject(nodeContext);
+
+            // MSBuild can still report a file access while the plugin ends: here, while the cache client shuts down.
+            LateAccessCacheClient cacheClient = new(() => repository.AddFileAccess(nodeContext, CreateLateRead(Path.Combine(logRoot, "a.txt"))));
+            TestPlugin plugin = new();
+            SetCacheClient(plugin, cacheClient);
+            SetFileAccessRepository(plugin, repository);
+
+            MockPluginLogger logger = new();
+            await plugin.EndBuildAsync(logger, CancellationToken.None);
+
+            Assert.IsTrue(cacheClient.ShutdownCalled);
+            Assert.Contains(
+                entry => entry.LogLevel == PluginLogLevel.Error && entry.Message.StartsWith("The build may have cached incorrect results: 1 file access(es) reported after their project finished", StringComparison.Ordinal),
+                logger.LogEntries);
+        }
+        finally
+        {
+            Directory.Delete(logRoot, recursive: true);
+        }
+    }
+#pragma warning restore CA2000
+
+    private static FileAccessData CreateLateRead(string path)
+        => new(
+            ReportedFileOperation.CreateFile,
+            RequestedAccess.Read,
+            processId: 123,
+            id: 0,
+            correlationId: 0,
+            error: 0,
+            DesiredAccess.GENERIC_READ,
+            FlagsAndAttributes.FILE_ATTRIBUTE_NORMAL,
+            path,
+            processArgs: null,
+            isAnAugmentedFileAccess: false);
+
+    private static void SetFileAccessRepository(TestPlugin plugin, FileAccessRepository repository)
+    {
+        FieldInfo repositoryField = typeof(MSBuildCachePluginBase<PluginSettings>).GetField(
+            "_fileAccessRepository",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        repositoryField.SetValue(plugin, repository);
+    }
+
     private static void SetCacheClient(TestPlugin plugin, ICacheClient cacheClient)
     {
         FieldInfo cacheClientField = typeof(MSBuildCachePluginBase<PluginSettings>).GetField(
@@ -262,6 +328,34 @@ public sealed class MSBuildCachePluginBaseTests
 
         protected override Task<ICacheClient> CreateCacheClientAsync(PluginLoggerBase logger, CancellationToken cancellationToken)
             => throw new NotSupportedException();
+    }
+
+    private sealed class LateAccessCacheClient(Action onShutdown) : ICacheClient
+    {
+        public bool ShutdownCalled { get; private set; }
+
+        public Task<NodeBuildResult> AddNodeAsync(
+            NodeContext nodeContext,
+            PathSet? pathSet,
+            IReadOnlyCollection<string> outputPaths,
+            Func<IReadOnlyDictionary<string, ContentHash>, NodeBuildResult> nodeBuildResultBuilder,
+            CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task<(PathSet?, NodeBuildResult?)> GetNodeAsync(
+            NodeContext nodeContext,
+            bool materializeOutputs,
+            CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        public Task ShutdownAsync(CancellationToken cancellationToken)
+        {
+            ShutdownCalled = true;
+            onShutdown();
+            return Task.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync() => default;
     }
 
     private sealed class FaultingCacheClient : ICacheClient

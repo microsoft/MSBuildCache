@@ -6,9 +6,11 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using DotNet.Globbing;
 using Microsoft.Build.Experimental.FileAccess;
 using Microsoft.Build.Experimental.ProjectCache;
+using Microsoft.Build.Framework;
 using Microsoft.MSBuildCache.Fingerprinting;
 
 namespace Microsoft.MSBuildCache.FileAccess;
@@ -36,6 +38,12 @@ internal sealed class FileAccessRepository : IDisposable
 
     private readonly PluginSettings _pluginSettings;
 
+    private readonly object _disposeLock = new();
+
+    private int _lateAccessCount;
+
+    private bool _isDisposed;
+
     public FileAccessRepository(PluginLoggerBase logger, PluginSettings pluginSettings)
     {
         _logger = logger;
@@ -44,14 +52,24 @@ internal sealed class FileAccessRepository : IDisposable
 
     public void Dispose()
     {
+        // MSBuild can still report a file access while the plugin ends. The states stay, so that such an access to a finished
+        // project is still a late access; only their logs are closed. A state created from now on starts finished, without a log.
+        lock (_disposeLock)
+        {
+            _isDisposed = true;
+        }
+
         foreach (KeyValuePair<NodeContext, FileAccessesState> kvp in _fileAccessStates)
         {
             FileAccessesState state = kvp.Value;
             state.Dispose();
         }
-
-        _fileAccessStates.Clear();
     }
+
+    /// <summary>
+    /// The number of file accesses reported after their project finished, outside the allowed patterns.
+    /// </summary>
+    public int LateAccessCount => Volatile.Read(ref _lateAccessCount);
 
     public void AddFileAccess(NodeContext nodeContext, FileAccessData fileAccessData)
         => GetFileAccessesState(nodeContext).AddFileAccess(fileAccessData);
@@ -63,7 +81,26 @@ internal sealed class FileAccessRepository : IDisposable
         => GetFileAccessesState(nodeContext).FinishProject();
 
     private FileAccessesState GetFileAccessesState(NodeContext nodeContext)
-        => _fileAccessStates.GetOrAdd(nodeContext, nodeContext => new FileAccessesState(nodeContext, _logger, _pluginSettings, _processTable));
+    {
+        if (_fileAccessStates.TryGetValue(nodeContext, out FileAccessesState? state))
+        {
+            return state;
+        }
+
+        // Under the lock, a state is either created before Dispose, which then disposes it, or created finished.
+        lock (_disposeLock)
+        {
+            return _fileAccessStates.GetOrAdd(
+                nodeContext,
+                nodeContext => new FileAccessesState(
+                    nodeContext,
+                    _logger,
+                    _pluginSettings,
+                    _processTable,
+                    () => Interlocked.Increment(ref _lateAccessCount),
+                    isRepositoryDisposed: _isDisposed));
+        }
+    }
 
     /// <summary>
     /// Builds the "ever-written or ancestor-of-written" set used to filter self-output probe
@@ -202,6 +239,8 @@ internal sealed class FileAccessRepository : IDisposable
 
         private readonly ConcurrentDictionary<ulong, string> _processTable;
 
+        private readonly Action _onLateAccess;
+
         private readonly StreamWriter _logFileStream;
 
         private Dictionary<string, FileAccessInfo>? _fileTable = new(StringComparer.OrdinalIgnoreCase);
@@ -216,16 +255,33 @@ internal sealed class FileAccessRepository : IDisposable
 
         private bool _isFinished;
 
+        private bool _hasLoggedLateAccess;
+
+        // The log is closed by FinishProject when no late access is allowed, and by Dispose. Accesses after that are only logged to the build.
+        private bool _isLogClosed;
+
         public FileAccessesState(
             NodeContext nodeContext,
             PluginLoggerBase logger,
             PluginSettings pluginSettings,
-            ConcurrentDictionary<ulong, string> processTable)
+            ConcurrentDictionary<ulong, string> processTable,
+            Action onLateAccess,
+            bool isRepositoryDisposed)
         {
             _nodeContext = nodeContext;
             _logger = logger;
             _pluginSettings = pluginSettings;
             _processTable = processTable;
+            _onLateAccess = onLateAccess;
+
+            // Created after the repository was disposed: every access is late, and there is no log.
+            if (isRepositoryDisposed)
+            {
+                _isFinished = true;
+                _isLogClosed = true;
+                _logFileStream = StreamWriter.Null;
+                return;
+            }
 
             // Only allocate the observations list when the feature flag is on. AddFileAccess uses _observations
             // being null vs non-null as the capture-or-skip signal so flag-off doesn't pay any per-probe cost.
@@ -240,7 +296,20 @@ internal sealed class FileAccessRepository : IDisposable
 
         public void Dispose()
         {
-            _logFileStream.Dispose();
+            lock (_stateLock)
+            {
+                CloseLog();
+            }
+        }
+
+        // Called under _stateLock.
+        private void CloseLog()
+        {
+            if (!_isLogClosed)
+            {
+                _logFileStream.Dispose();
+                _isLogClosed = true;
+            }
         }
 
         public void AddFileAccess(FileAccessData fileAccessData)
@@ -250,12 +319,18 @@ internal sealed class FileAccessRepository : IDisposable
             {
                 if (_isFinished)
                 {
-                    string? processName = null;
-                    Glob? processMatch = null;
-                    if (_processTable.TryGetValue(fileAccessData.ProcessId, out processName))
+                    string? processName;
+                    if (fileAccessData.Operation == ReportedFileOperation.Process)
                     {
-                        processMatch = IsAllowFileAccessAfterProjectFinishProcessPatterns(processName);
+                        // A process that starts after the project finished is not in the process table yet: its start carries its path.
+                        processName = path;
                     }
+                    else
+                    {
+                        _processTable.TryGetValue(fileAccessData.ProcessId, out processName);
+                    }
+
+                    Glob? processMatch = processName != null ? IsAllowFileAccessAfterProjectFinishProcessPatterns(processName) : null;
 
                     Glob? fileMatch = IsAllowFileAccessAfterProjectFinishFilePatterns(path);
 
@@ -277,9 +352,26 @@ internal sealed class FileAccessRepository : IDisposable
                     }
                     else
                     {
-                        throw new InvalidOperationException(
+                        // The project's cache entry is already stored, so this access may be missing from it, or may belong to
+                        // another project: MSBuild attributes a report to the request executing on the node when it handles the
+                        // report (dotnet/msbuild#15741). Either way the cache may be incorrect, so the build fails. This method
+                        // runs on MSBuild's file access reporting thread, where an exception would crash the build: log an error,
+                        // and the plugin fails the build when it ends. One error per project, then messages: such accesses come in bursts.
+                        _onLateAccess();
+                        string message =
                             $"File access reported from process `{processName}` after the project finished. " +
-                            $"This may lead to incorrect caching. Node Id: {_nodeContext.Id}, Path: {path}");
+                            $"This may lead to incorrect caching. Node Id: {_nodeContext.Id}, Path: {path}";
+                        if (_hasLoggedLateAccess)
+                        {
+                            _logger.LogMessage(message, MessageImportance.Low);
+                        }
+                        else
+                        {
+                            _hasLoggedLateAccess = true;
+                            _logger.LogError(message);
+                        }
+
+                        return;
                     }
                 }
 
@@ -302,34 +394,42 @@ internal sealed class FileAccessRepository : IDisposable
 
                 if (operation == ReportedFileOperation.Process)
                 {
-                    _logFileStream.WriteLine($"New process: PId {processId}, process name {path}, arguments {fileAccessData.ProcessArgs}");
+                    if (!_isLogClosed)
+                    {
+                        _logFileStream.WriteLine($"New process: PId {processId}, process name {path}, arguments {fileAccessData.ProcessArgs}");
+                    }
+
                     _processTable.TryAdd(processId, path);
                 }
 
-                // Note: This is a hot path, so writing fields one at a time to avoid the overhead of a string.Format with many arguments.
-                _logFileStream.Write(processId);
-                _logFileStream.Write(", ");
-                _logFileStream.Write(fileAccessData.Id);
-                _logFileStream.Write(", ");
-                _logFileStream.Write(fileAccessData.CorrelationId);
-                _logFileStream.Write(", ");
-                UInt32FlagsFormatter<DesiredAccess>.Write(_logFileStream, (uint)desiredAccess);
-                _logFileStream.Write(", ");
-                UInt32FlagsFormatter<FlagsAndAttributes>.Write(_logFileStream, (uint)flagsAndAttributes);
-                _logFileStream.Write(", ");
-                WriteRequestedAccess(_logFileStream, requestedAccess);
-                _logFileStream.Write(", ");
-                _logFileStream.Write(ReportedFileOperationNames[(int)operation]);
-                _logFileStream.Write(", ");
-                _logFileStream.Write(path);
-                _logFileStream.Write(", ");
-                _logFileStream.Write(error);
-                if (isAnAugmentedFileAccess)
+                // The log is closed after the project finished when no late access is allowed, or when the repository is disposed.
+                if (!_isLogClosed)
                 {
-                    _logFileStream.Write(" (Augmented)");
-                }
+                    // Note: This is a hot path, so writing fields one at a time to avoid the overhead of a string.Format with many arguments.
+                    _logFileStream.Write(processId);
+                    _logFileStream.Write(", ");
+                    _logFileStream.Write(fileAccessData.Id);
+                    _logFileStream.Write(", ");
+                    _logFileStream.Write(fileAccessData.CorrelationId);
+                    _logFileStream.Write(", ");
+                    UInt32FlagsFormatter<DesiredAccess>.Write(_logFileStream, (uint)desiredAccess);
+                    _logFileStream.Write(", ");
+                    UInt32FlagsFormatter<FlagsAndAttributes>.Write(_logFileStream, (uint)flagsAndAttributes);
+                    _logFileStream.Write(", ");
+                    WriteRequestedAccess(_logFileStream, requestedAccess);
+                    _logFileStream.Write(", ");
+                    _logFileStream.Write(ReportedFileOperationNames[(int)operation]);
+                    _logFileStream.Write(", ");
+                    _logFileStream.Write(path);
+                    _logFileStream.Write(", ");
+                    _logFileStream.Write(error);
+                    if (isAnAugmentedFileAccess)
+                    {
+                        _logFileStream.Write(" (Augmented)");
+                    }
 
-                _logFileStream.WriteLine();
+                    _logFileStream.WriteLine();
+                }
 
                 // Classify probes/enumerations BEFORE the generic `error != 0` short-circuit below — probes
                 // can have not-found errors (ERROR_FILE_NOT_FOUND for AbsentPathProbe) that must not be dropped.
@@ -424,6 +524,12 @@ internal sealed class FileAccessRepository : IDisposable
 
                 _processTable.TryRemove(processData.ProcessId, out _);
 
+                // FinishProject or Dispose may have closed the log already.
+                if (_isLogClosed)
+                {
+                    return;
+                }
+
                 _logFileStream.WriteLine(
                     "Process exited. PId: {0}, Parent: {1}, Name: {2}, ExitCode: {3}, CreationTime: {4}, ExitTime: {5}",
                     processData.ProcessId,
@@ -443,7 +549,10 @@ internal sealed class FileAccessRepository : IDisposable
             lock (_stateLock)
             {
                 _isFinished = true;
-                _logFileStream.WriteLine("Project finished");
+                if (!_isLogClosed)
+                {
+                    _logFileStream.WriteLine("Project finished");
+                }
 
                 fileTable = _fileTable!;
                 deletedDirectories = _deletedDirectories!;
@@ -458,7 +567,7 @@ internal sealed class FileAccessRepository : IDisposable
                     _pluginSettings.AllowFileAccessAfterProjectFinishProcessPatterns.Count == 0 &&
                     _pluginSettings.AllowProcessCloseAfterProjectFinishProcessPatterns.Count == 0)
                 {
-                    _logFileStream.Dispose();
+                    CloseLog();
                 }
             }
 
