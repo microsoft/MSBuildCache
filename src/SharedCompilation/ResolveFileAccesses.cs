@@ -16,6 +16,7 @@ namespace Microsoft.MSBuildCache.SharedCompilation;
 /// the <see cref="VBCSCompilerReporter"/>, which parses
 /// them and reports file accesses.
 /// </summary>
+[MSBuildMultiThreadableTask]
 public sealed class ResolveFileAccesses : Task
 {
     private string? _language;
